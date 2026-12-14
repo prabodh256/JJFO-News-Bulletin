@@ -12,6 +12,7 @@ Fixes over v11:
   9. NAME_VARIANTS for companies whose brand differs from search term
 """
 
+import argparse
 import csv
 import os
 import re
@@ -35,8 +36,12 @@ log = logging.getLogger(__name__)
 BASE_DIR        = Path(__file__).parent
 COMPANIES_CSV   = BASE_DIR / "companies.csv"
 RECIPIENTS_CSV  = BASE_DIR / "recipients.csv"
-COMPETITORS_CSV = BASE_DIR / "competitors.csv"
-LAST_DISCOVERY  = BASE_DIR / ".last_competitor_discovery"
+COMPETITORS_CSV         = BASE_DIR / "competitors.csv"
+COMPETITORS_PENDING_CSV = BASE_DIR / "competitors_pending.csv"
+LAST_DISCOVERY   = BASE_DIR / ".last_competitor_discovery"
+PREVIEW_HTML     = BASE_DIR / "digest_preview.html"
+SENT_ARCHIVE_CSV = BASE_DIR / "sent_archive.csv"
+ARCHIVE_FIELDS   = ["date", "company", "title", "link", "source"]
 
 SMTP_HOST   = os.environ.get("SMTP_HOST",   "smtp.gmail.com")
 SMTP_PORT   = int(os.environ.get("SMTP_PORT", "587"))
@@ -99,18 +104,30 @@ SEARCH_ALIAS = {
 # For name-in-title check: what strings count as "this company" in a headline
 NAME_VARIANTS = {
     "API Holdings":     ["API Holdings", "PharmEasy"],
+    "AU SFB":           ["AU SFB", "AU Small Finance Bank", "AU Bank", "AU"],
     "PB Fintech":       ["PB Fintech", "PolicyBazaar", "PaisaBazaar"],
     "August Jewellery": ["August Jewellery", "Melorra"],
-    "NSEIndia":         ["NSE", "National Stock Exchange"],
-    "Orange Credit":    ["Orange Retail Finance", "Orange Credit"],
-    "Terra":            ["Letsterra", "Terra"],
-    "GRIP":             ["Gripinvest", "GRIP", "Grip Invest"],
-    "Rooter":           ["Rooter"],
+    "NSEIndia":         ["NSEIndia", "NSE", "National Stock Exchange", "NSE India"],
+    "Orange Credit":    ["Orange Credit", "Orange Retail Finance"],
+    "Terra":            ["Terra", "Letsterra"],
+    "GRIP":             ["GRIP", "Grip Invest", "Gripinvest"],
+    "Grip":             ["Grip", "Grip Invest", "Gripinvest"],
+    "Rooter":           ["Rooter", "Rooter.gg"],
     "White Owl":        ["White Owl"],
-    "Right Health":     ["Wysa"],
-    "RainPlatform":     ["Rain"],
-    "EPlane":           ["EPlane", "ePlane"],
+    "Right Health":     ["Right Health", "Wysa"],
+    "RainPlatform":     ["RainPlatform", "Rain"],
+    "EPlane":           ["EPlane", "ePlane", "EPlane Company"],
+    "Ondoor Concepts":  ["Ondoor Concepts", "Ondoor"],
+    "Dr. Paws":         ["Dr. Paws", "Dr Paws"],
+    "Stranger & Sons":  ["Stranger & Sons", "Stranger and Sons"],
 }
+
+for _company, _alias in SEARCH_ALIAS.items():
+    _variants = NAME_VARIANTS.setdefault(_company, [_company])
+    if _company not in _variants:
+        _variants.insert(0, _company)
+    if _alias not in _variants:
+        _variants.append(_alias)
 
 # ── AMBIGUOUS_NAMES ───────────────────────────────────────────────────────────
 AMBIGUOUS_NAMES = {
@@ -180,14 +197,19 @@ def is_duplicate(title: str, seen: list[str], threshold: float = 0.82) -> bool:
     return False
 
 # ── Company name in title check ───────────────────────────────────────────────
+def name_in_title(title: str, variants: list[str]) -> bool:
+    """Match any variant as a whole word; all-caps variants are case-sensitive."""
+    for v in variants:
+        flags = 0 if v.isupper() else re.IGNORECASE
+        pattern = rf"(?<!\w){re.escape(v)}(?!\w)"
+        if re.search(pattern, title, flags):
+            return True
+    return False
+
 def company_name_in_title(title: str, company_name: str) -> bool:
     """Check if company name (or any known variant) appears in the title."""
     variants = NAME_VARIANTS.get(company_name, [company_name])
-    title_lower = title.lower()
-    for v in variants:
-        if v.lower() in title_lower:
-            return True
-    return False
+    return name_in_title(title, variants)
 
 # ── Google News RSS fetch ─────────────────────────────────────────────────────
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; JJFOBot/1.0)"}
@@ -295,8 +317,7 @@ def filter_articles(articles: list[dict], company_name: str,
     return out
 
 def competitor_name_in_title(title: str, competitor: str) -> bool:
-    pattern = re.compile(re.escape(competitor), re.IGNORECASE)
-    return bool(pattern.search(title))
+    return name_in_title(title, [competitor])
 
 # ── Monthly competitor discovery (unchanged from v11) ─────────────────────────
 def should_run_discovery() -> bool:
@@ -328,6 +349,12 @@ COMPANY_IN_HEADLINE_RE = re.compile(
 def discover_competitors(existing_competitors, portfolio_names):
     log.info("Running monthly competitor discovery...")
     existing_set = {c["competitor"].lower() for c in existing_competitors}
+    if COMPETITORS_PENDING_CSV.exists():
+        with open(COMPETITORS_PENDING_CSV, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                comp = (row.get("competitor") or "").strip().lower()
+                if comp:
+                    existing_set.add(comp)
     new_rows = []
     seen_new = set()
     for sector_query in DISCOVERY_SECTORS:
@@ -352,7 +379,7 @@ def discover_competitors(existing_competitors, portfolio_names):
             sector = sector_query.replace(" India startup", "").replace(" India", "")
             new_rows.append({
                 "portfolio_company": "", "competitor": candidate,
-                "sector": sector, "source": a["link"],
+                "sector": sector, "headline": title, "link": a["link"],
                 "discovered_on": str(date.today()),
             })
             seen_new.add(candidate.lower())
@@ -362,15 +389,15 @@ def discover_competitors(existing_competitors, portfolio_names):
 def save_new_competitors(new_rows):
     if not new_rows:
         return
-    file_exists = COMPETITORS_CSV.exists()
-    fieldnames = ["portfolio_company", "competitor", "sector", "source", "discovered_on"]
-    with open(COMPETITORS_CSV, "a", newline="", encoding="utf-8") as f:
+    write_header = not COMPETITORS_PENDING_CSV.exists() or COMPETITORS_PENDING_CSV.stat().st_size == 0
+    fieldnames = ["portfolio_company", "competitor", "sector", "headline", "link", "discovered_on"]
+    with open(COMPETITORS_PENDING_CSV, "a", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
-        if not file_exists:
+        if write_header:
             writer.writeheader()
         for row in new_rows:
             writer.writerow(row)
-    log.info(f"Appended {len(new_rows)} new competitor candidates to competitors.csv")
+    log.info(f"Appended {len(new_rows)} new competitor candidates to {COMPETITORS_PENDING_CSV.name}")
 
 def mark_discovery_done():
     LAST_DISCOVERY.write_text(str(date.today()))
@@ -501,8 +528,99 @@ def send_email(html_body, recipients, today):
         log.error(f"Email send failed: {e}")
         raise
 
+# ── Sent archive (cross-run deduplication) ─────────────────────────────────────
+def load_sent_archive() -> tuple[set[str], list[str]]:
+    if not SENT_ARCHIVE_CSV.exists():
+        return set(), []
+    links: set[str] = set()
+    titles: list[str] = []
+    with open(SENT_ARCHIVE_CSV, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            link = (row.get("link") or "").strip()
+            title = (row.get("title") or "").strip().lower()
+            if link:
+                links.add(link)
+            if title:
+                titles.append(title)
+    return links, titles
+
+def is_archived(title: str, link: str, archived_links: set[str],
+                archived_titles: list[str], threshold: float = 0.82) -> bool:
+    clean_link = (link or "").strip()
+    if clean_link and clean_link in archived_links:
+        return True
+    t = (title or "").lower().strip()
+    for s in archived_titles:
+        if SequenceMatcher(None, t, s).ratio() > threshold:
+            return True
+    return False
+
+def filter_against_archive(portfolio_sections: dict, competitor_articles: list[dict],
+                           archived_links: set[str], archived_titles: list[str],
+                           today_iso: str) -> tuple[dict, list[dict], list[dict]]:
+    new_rows: list[dict] = []
+
+    filtered_portfolio: dict = {}
+    for sec, articles in portfolio_sections.items():
+        kept = []
+        for a in articles:
+            if is_archived(a["title"], a["link"], archived_links, archived_titles):
+                continue
+            kept.append(a)
+            clean_link = a["link"].strip()
+            if clean_link:
+                archived_links.add(clean_link)
+            archived_titles.append(a["title"].lower().strip())
+            new_rows.append({
+                "date": today_iso,
+                "company": a["company"],
+                "title": a["title"],
+                "link": clean_link,
+                "source": a["source"],
+            })
+        if kept:
+            filtered_portfolio[sec] = kept
+
+    filtered_competitors: list[dict] = []
+    for a in competitor_articles:
+        if is_archived(a["title"], a["link"], archived_links, archived_titles):
+            continue
+        filtered_competitors.append(a)
+        clean_link = a["link"].strip()
+        if clean_link:
+            archived_links.add(clean_link)
+        archived_titles.append(a["title"].lower().strip())
+        new_rows.append({
+            "date": today_iso,
+            "company": a["competitor"],
+            "title": a["title"],
+            "link": clean_link,
+            "source": a["source"],
+        })
+
+    return filtered_portfolio, filtered_competitors, new_rows
+
+def append_sent_archive(rows: list[dict]) -> None:
+    if not rows:
+        return
+    write_header = not SENT_ARCHIVE_CSV.exists() or SENT_ARCHIVE_CSV.stat().st_size == 0
+    with open(SENT_ARCHIVE_CSV, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=ARCHIVE_FIELDS)
+        if write_header:
+            writer.writeheader()
+        writer.writerows(rows)
+    log.info(f"Appended {len(rows)} article(s) to {SENT_ARCHIVE_CSV.name}")
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
+    parser = argparse.ArgumentParser(description="JJFO News Bulletin Scraper")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Save digest to digest_preview.html instead of sending email",
+    )
+    args = parser.parse_args()
+
     today_str = datetime.now().strftime("%B %d, %Y")
     log.info(f"=== JJFO Scraper v12 — {today_str} ===")
     companies    = load_companies()
@@ -515,7 +633,6 @@ def main():
         new_comps = discover_competitors(competitors, portfolio_names)
         if new_comps:
             save_new_competitors(new_comps)
-            competitors = load_competitors()
         mark_discovery_done()
     else:
         log.info("Competitor discovery already ran this month — skipping.")
@@ -524,11 +641,22 @@ def main():
     portfolio_sections = scrape_portfolio(companies)
     log.info("--- Scraping competitors ---")
     competitor_articles = scrape_competitors(competitors)
-    log.info(f"Portfolio articles: {sum(len(v) for v in portfolio_sections.values())}")
-    log.info(f"Competitor articles: {len(competitor_articles)}")
+
+    archived_links, archived_titles = load_sent_archive()
+    today_iso = str(date.today())
+    portfolio_sections, competitor_articles, new_archive_rows = filter_against_archive(
+        portfolio_sections, competitor_articles, archived_links, archived_titles, today_iso
+    )
+    log.info(f"Portfolio articles (after archive): {sum(len(v) for v in portfolio_sections.values())}")
+    log.info(f"Competitor articles (after archive): {len(competitor_articles)}")
 
     html = render_html(portfolio_sections, competitor_articles, today_str)
-    send_email(html, recipients, today_str)
+    if args.dry_run:
+        PREVIEW_HTML.write_text(html, encoding="utf-8")
+        log.info(f"Dry run — saved preview to {PREVIEW_HTML}")
+    else:
+        send_email(html, recipients, today_str)
+    append_sent_archive(new_archive_rows)
     log.info("=== Done ===")
 
 if __name__ == "__main__":
